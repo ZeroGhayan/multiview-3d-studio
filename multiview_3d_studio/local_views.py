@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Núcleo 100% local: exportar vistas ortográficas (3D->2D) e projetar vistas editadas de volta (2D->3D)."""
+"""Núcleo 100% local: exportar vistas ortográficas (3D->2D) e projetar vistas editadas de volta (2D->3D).
+
+0.5.0 — vistas auxiliares:
+- vistas 3/4 ortográficas (front_left, front_right, back_left, back_right) com elevação opcional;
+- câmeras livres da cena (ORTHO ou PERSP), exportadas sem nunca alterar/apagar as câmeras do usuário;
+- projeção 2D->3D lê todas as vistas de multiview_cameras.json, com projeção em perspectiva exata.
+"""
 import json
 import math
 import os
+import re
+import time
+import unicodedata
 
 import bpy
 import numpy as np
@@ -26,6 +35,13 @@ VIEW_DIR = {  # direção do centro do objeto até a câmera
     "front": (0, -1, 0), "back": (0, 1, 0), "left": (-1, 0, 0),
     "right": (1, 0, 0), "top": (0, 0, 1), "bottom": (0, 0, -1),
 }
+
+# 0.5.0: vistas auxiliares 3/4. Azimute em graus em torno de Z, 0 = frente (câmera em -Y),
+# positivo gira para +X (direita do modelo visto de frente).
+THREE_QUARTER = (("front_right", 45.0), ("front_left", -45.0),
+                 ("back_right", 135.0), ("back_left", -135.0))
+TEMP_PREFIX = "MV3D_"
+AUX_SOURCES = ("three_quarter", "scene_camera")
 
 
 class LocalError(Exception):
@@ -88,21 +104,172 @@ def world_bbox(objs, depsgraph):
     return p.min(0), p.max(0)
 
 
+# ---------------------------------------------------------------- 0.5.0: utilidades de câmera
+def _log():
+    try:
+        from . import logger
+        return logger
+    except Exception:
+        return None
+
+
+def _loginfo(msg, *args):
+    lg = _log()
+    if lg is not None:
+        try:
+            lg.info(msg, *args)
+        except Exception:
+            pass
+
+
+def _logwarn(msg, *args):
+    lg = _log()
+    if lg is not None:
+        try:
+            lg.warning(msg, *args)
+        except Exception:
+            pass
+
+
+def slugify(name):
+    """Nome limpo para arquivos/vistas: minúsculas, sem acentos, só [a-z0-9_]."""
+    txt = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii")
+    txt = re.sub(r"[^a-zA-Z0-9]+", "_", txt).strip("_").lower()
+    return txt or "camera"
+
+
+def unique_view_name(base, taken):
+    """Devolve base, ou base_2, base_3... se já estiver em 'taken' (conjunto, atualizado)."""
+    name = base
+    k = 2
+    while name in taken:
+        name = "%s_%d" % (base, k)
+        k += 1
+    taken.add(name)
+    return name
+
+
+def look_rotation(direction_to_camera, up=(0.0, 0.0, 1.0)):
+    """Matriz de rotação 3x3 (colunas = eixos locais) de uma câmera que fica na direção dada
+    a partir do centro e olha para o centro, com o 'cima' da imagem o mais próximo possível de 'up'.
+    Para as 6 vistas padrão reproduz exatamente VIEW_ROT."""
+    z = np.array(direction_to_camera, dtype=np.float64)
+    z = z / (np.linalg.norm(z) or 1.0)
+    u = np.array(up, dtype=np.float64)
+    x = np.cross(u, z)
+    if np.linalg.norm(x) < 1e-9:  # olhando exatamente de cima/baixo
+        x = np.array((1.0, 0.0, 0.0)) if z[2] > 0 else np.array((-1.0, 0.0, 0.0))
+        if z[2] < 0:
+            x = np.array((1.0, 0.0, 0.0))
+    x = x / np.linalg.norm(x)
+    y = np.cross(z, x)
+    y = y / np.linalg.norm(y)
+    return np.stack([x, y, z], axis=1)
+
+
+def three_quarter_direction(azimuth_deg, elevation_deg):
+    """Direção (unitária) do centro até a câmera 3/4. Azimute 0 = frente (-Y); elevação positiva = câmera acima."""
+    a = math.radians(float(azimuth_deg))
+    e = math.radians(float(elevation_deg))
+    return np.array((math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)), dtype=np.float64)
+
+
+def camera_frame_params(cam_data, scene):
+    """Parâmetros exatos de projeção da câmera, obtidos de Camera.view_frame(scene).
+
+    view_frame já considera tipo (ORTHO/PERSP), sensor_fit, sensor_width/height, lens, shift,
+    ortho_scale e a proporção/aspecto de pixel do render atual. Os cantos são devolvidos no
+    espaço local da câmera; para PERSP ficam no plano z = frame_z (< 0), para ORTHO em z = -1.
+
+    PERSP: um ponto (x, y, z) no espaço da câmera (z < 0 à frente) projeta em
+        u = (((x / -z) - shift_x) / tan_half_fov_x * 0.5 + 0.5) * largura
+        v = (((y / -z) - shift_y) / tan_half_fov_y * 0.5 + 0.5) * altura
+    ORTHO: u = ((x - center_x) / (right - left) * 0.5 + 0.5) * largura (idem v com y).
+    """
+    fr = [tuple(p) for p in cam_data.view_frame(scene=scene)]
+    xs = [p[0] for p in fr]
+    ys = [p[1] for p in fr]
+    left, right = min(xs), max(xs)
+    bottom, top = min(ys), max(ys)
+    frame_z = float(fr[0][2])
+    out = {
+        "frame_left": left, "frame_right": right, "frame_bottom": bottom, "frame_top": top,
+        "frame_z": frame_z,
+    }
+    if cam_data.type == "PERSP":
+        d = abs(frame_z) or 1.0
+        out.update(
+            tan_half_fov_x=(right - left) / 2.0 / d,
+            tan_half_fov_y=(top - bottom) / 2.0 / d,
+            shift_x=(right + left) / 2.0 / d,
+            shift_y=(top + bottom) / 2.0 / d,
+        )
+    else:
+        out.update(
+            frame_width=right - left,
+            frame_height=top - bottom,
+            center_x=(right + left) / 2.0,
+            center_y=(top + bottom) / 2.0,
+            shift_x=float(getattr(cam_data, "shift_x", 0.0)),
+            shift_y=float(getattr(cam_data, "shift_y", 0.0)),
+        )
+    return out
+
+
+def is_temp_object(obj):
+    return obj is not None and obj.name.startswith(TEMP_PREFIX)
+
+
+def collect_scene_cameras(scene, collection=None):
+    """Câmeras livres da cena (ou de uma coleção, incluindo subcoleções), sem as temporárias MV3D_*."""
+    if collection is not None:
+        pool = list(collection.all_objects)
+    else:
+        pool = list(scene.objects)
+    cams, skipped = [], []
+    seen = set()
+    for o in pool:
+        if o.type != "CAMERA" or o.as_pointer() in seen:
+            continue
+        seen.add(o.as_pointer())
+        if is_temp_object(o) or (o.data is not None and o.data.name.startswith(TEMP_PREFIX)):
+            continue
+        if collection is None:
+            # só câmeras que pertencem à cena
+            pass
+        if o.data is None or o.data.type not in {"ORTHO", "PERSP"}:
+            skipped.append((o.name, getattr(o.data, "type", None)))
+            continue
+        cams.append(o)
+    cams.sort(key=lambda o: o.name.lower())
+    return cams, skipped
+
+
 # ---------------------------------------------------------------- 3D -> 2D
 class ExportJob:
-    """Exportação 3D->2D em passos (0.4.0).
+    """Exportação 3D->2D em passos (0.4.0; vistas auxiliares na 0.5.0).
 
     Uso:
         job = ExportJob(context, objs, out_dir, ...)
-        job.prepare()            # thread principal: backup da cena, mundo, compositor
+        job.prepare()            # thread principal: backup da cena, mundo, compositor, lista de vistas
         while not job.done:      # thread principal: 1 vista por passo (a UI respira entre elas)
             job.step()
         files, meta = job.finish()   # grava multiview_cameras.json
         job.cleanup()            # SEMPRE (try/finally): restaura a cena e apaga câmeras/luzes temporárias
+
+    Vistas auxiliares (0.5.0):
+        aux_three_quarter: adiciona front_right, front_left, back_right, back_left (ortográficas,
+            azimutes ±45°/±135°, elevação aux_elevation em graus).
+        aux_scene_cameras: adiciona as câmeras da cena (ou só as de aux_cam_collection), ORTHO ou PERSP,
+            com nome cam_<slug>. As câmeras do usuário são apenas LIDAS (renderizadas como câmera ativa
+            da cena temporariamente); nunca são movidas, alteradas ou apagadas.
+    Cada passo da lista é um dict: {"name", "kind": "standard"|"three_quarter"|"scene_camera", ...}.
     """
 
     def __init__(self, context, objs, out_dir, resolution=1024, margin=0.1,
-                 include_top_bottom=False, save_depth=True):
+                 include_top_bottom=False, save_depth=True,
+                 aux_three_quarter=False, aux_elevation=0.0,
+                 aux_scene_cameras=False, aux_cam_collection=None):
         self.context = context
         self.objs = list(objs)
         self.out_dir = bpy.path.abspath(out_dir)
@@ -110,7 +277,12 @@ class ExportJob:
         self.margin = margin
         self.include_top_bottom = include_top_bottom
         self.save_depth = save_depth
-        self.views = list(SIDES) + (list(TOPBOTTOM) if include_top_bottom else [])
+        self.aux_three_quarter = bool(aux_three_quarter)
+        self.aux_elevation = float(aux_elevation)
+        self.aux_scene_cameras = bool(aux_scene_cameras)
+        self.aux_cam_collection = aux_cam_collection
+        self.views = [{"name": v, "kind": "standard"}
+                      for v in list(SIDES) + (list(TOPBOTTOM) if include_top_bottom else [])]
         self.index = 0
         self.written = []
         self.prepared = False
@@ -121,6 +293,9 @@ class ExportJob:
         self.coll = None
         self.hidden = {}
         self.created_coll = False
+        self.aux_exported = []
+        self.aux_skipped = []
+        self.view_times = {}
 
     @property
     def done(self):
@@ -131,7 +306,37 @@ class ExportJob:
         return len(self.views)
 
     def next_view(self):
-        return None if self.done else self.views[self.index]
+        return None if self.done else self.views[self.index]["name"]
+
+    def view_kind(self, i=None):
+        i = self.index if i is None else i
+        return None if i >= len(self.views) else self.views[i]["kind"]
+
+    # ------------------------------------------------------------- preparação
+    def _plan_auxiliary(self):
+        taken = {v["name"] for v in self.views}
+        if self.aux_three_quarter:
+            for name, az in THREE_QUARTER:
+                nm = unique_view_name(name, taken)
+                self.views.append({"name": nm, "kind": "three_quarter", "azimuth": az,
+                                   "elevation": self.aux_elevation})
+            _loginfo("Exportar vistas: vistas 3/4 ligadas. elevação=%.2f° azimutes=%s",
+                     self.aux_elevation, [az for _, az in THREE_QUARTER])
+        if self.aux_scene_cameras:
+            coll = self.aux_cam_collection
+            cams, skipped = collect_scene_cameras(self.scene, coll)
+            for nm, tp in skipped:
+                self.aux_skipped.append(nm)
+                _logwarn("Exportar vistas: câmera '%s' ignorada (tipo %s não suportado; use ORTHO ou PERSP).", nm, tp)
+            _loginfo("Exportar vistas: câmeras livres ligadas. coleção=%s câmeras=%s",
+                     coll.name if coll is not None else "(todas da cena)",
+                     [(c.name, c.data.type) for c in cams])
+            if not cams:
+                _logwarn("Exportar vistas: nenhuma câmera livre encontrada%s.",
+                         (" na coleção '%s'" % coll.name) if coll is not None else " na cena")
+            for c in cams:
+                nm = unique_view_name("cam_" + slugify(c.name), taken)
+                self.views.append({"name": nm, "kind": "scene_camera", "object": c, "camera_name": c.name})
 
     def prepare(self):
         os.makedirs(self.out_dir, exist_ok=True)
@@ -169,8 +374,12 @@ class ExportJob:
             scene.collection.children.link(coll)
             self.created_coll = True
         self.coll = coll
+        # 0.5.0: só remove temporários MV3D_*; qualquer objeto do usuário que esteja aqui fica intacto
         for o in list(coll.objects):
-            bpy.data.objects.remove(o, do_unlink=True)
+            if is_temp_object(o):
+                bpy.data.objects.remove(o, do_unlink=True)
+            else:
+                _logwarn("Exportar vistas: objeto '%s' do usuário está na coleção %s; mantido.", o.name, COLLECTION)
 
         world = bpy.data.worlds.new("MV3D_World")
         self.world = world
@@ -181,12 +390,17 @@ class ExportJob:
             bg.inputs[1].default_value = 1.0
 
         self.meta = {
-            "format": "multiview_3d_studio.cameras", "version": 1,
+            "format": "multiview_3d_studio.cameras", "version": 2,
+            "addon_version": "0.5.0",
             "blender": bpy.app.version_string,
             "objects": [o.name for o in self.objs],
             "bbox_min": bmin.tolist(), "bbox_max": bmax.tolist(), "center": self.center.tolist(),
             "resolution": [self.resolution, self.resolution], "margin": self.margin,
-            "convention": "Blender: frente do objeto = -Y; câmera olha pelo -Z local. front=-Y, back=+Y, left=-X, right=+X, top=+Z, bottom=-Z.",
+            "convention": "Blender: frente do objeto = -Y; câmera olha pelo -Z local. front=-Y, back=+Y, left=-X, right=+X, top=+Z, bottom=-Z. "
+                          "3/4: azimute 0 = frente, positivo para +X. type ausente = ORTHO; is_auxiliary ausente = False.",
+            "auxiliary": {"three_quarter": self.aux_three_quarter, "elevation": self.aux_elevation,
+                          "scene_cameras": self.aux_scene_cameras,
+                          "camera_collection": self.aux_cam_collection.name if self.aux_cam_collection else None},
             "views": {},
         }
         scene.world = world
@@ -210,24 +424,97 @@ class ExportJob:
             fo.file_output_items.new("FLOAT", "Depth")
             ng.links.new(rl.outputs["Depth"], fo.inputs["Depth"])
             scene.render.use_compositing = True
+        self._plan_auxiliary()
+        _loginfo("Exportar vistas: plano de vistas = %s", [(v["name"], v["kind"]) for v in self.views])
         return self
 
+    # ------------------------------------------------------------- luzes
+    def _add_lights(self, v, parent=None, matrix=None):
+        """Sol principal + preenchimento, com a mesma orientação relativa da câmera."""
+        ld = bpy.data.lights.new("MV3D_Sun_" + v, "SUN")
+        ld.energy = 2.0
+        ld.angle = math.radians(15)
+        sun = bpy.data.objects.new("MV3D_Sun_" + v, ld)
+        self.coll.objects.link(sun)
+        fill = bpy.data.lights.new("MV3D_Fill_" + v, "SUN")
+        fill.energy = 0.6
+        fo2 = bpy.data.objects.new("MV3D_Fill_" + v, fill)
+        self.coll.objects.link(fo2)
+        if parent is not None:
+            sun.parent = parent
+            sun.rotation_euler = (math.radians(20), math.radians(15), 0)
+            fo2.parent = parent
+            fo2.rotation_euler = (math.radians(-25), math.radians(-30), 0)
+        else:
+            # câmera do usuário: NÃO usar parentesco (isso alteraria a lista de filhos dela);
+            # copia a orientação e aplica a rotação relativa às luzes.
+            from mathutils import Euler
+            base = matrix.to_quaternion()
+            sun.rotation_mode = "QUATERNION"
+            fo2.rotation_mode = "QUATERNION"
+            sun.rotation_quaternion = base @ Euler((math.radians(20), math.radians(15), 0), "XYZ").to_quaternion()
+            fo2.rotation_quaternion = base @ Euler((math.radians(-25), math.radians(-30), 0), "XYZ").to_quaternion()
+            loc = matrix.translation
+            sun.location = loc
+            fo2.location = loc
+
+    def _render_to(self, v):
+        scene = self.scene
+        png = os.path.join(self.out_dir, v + ".png")
+        scene.render.filepath = png
+        if self.ng is not None:
+            self.ng.nodes["MV3D_DepthOut"].file_name = v + "_"
+        bpy.context.view_layer.update()
+        bpy.ops.render.render(write_still=True)
+        self.written.append(png)
+        return os.path.join("depth", v + "_Depth.exr") if self.ng is not None else None
+
+    def _ortho_frame_from_bbox(self, Rn):
+        bmin, bmax, center = self.bmin, self.bmax, self.center
+        corners = np.array([[x, y, z] for x in (bmin[0], bmax[0]) for y in (bmin[1], bmax[1]) for z in (bmin[2], bmax[2])])
+        loc_c = (corners - center) @ Rn  # coordenadas no espaço da câmera (sem translação)
+        ext = float(max(loc_c[:, 0].max() - loc_c[:, 0].min(), loc_c[:, 1].max() - loc_c[:, 1].min()))
+        return ext * (1.0 + 2.0 * self.margin) if ext > 0 else self.diag
+
+    # ------------------------------------------------------------- passos
     def step(self):
         """Renderiza a próxima vista. Devolve o nome da vista renderizada (ou None se acabou)."""
         if self.done:
             return None
-        v = self.views[self.index]
+        spec = self.views[self.index]
+        v, kind = spec["name"], spec["kind"]
+        t0 = time.time()
+        if kind == "scene_camera":
+            self._step_scene_camera(spec)
+        else:
+            self._step_generated(spec)
+        self.view_times[v] = round(time.time() - t0, 3)
+        if kind != "standard":
+            vm = self.meta["views"].get(v, {})
+            self.aux_exported.append(v)
+            _loginfo("Exportar vistas: vista auxiliar '%s' (%s, câmera %s%s) renderizada em %.2f s",
+                     v, kind, vm.get("type"),
+                     (", origem '%s'" % vm.get("camera_name")) if kind == "scene_camera" else
+                     (", azimute %.1f°, elevação %.1f°" % (spec["azimuth"], spec["elevation"])),
+                     self.view_times[v])
+        self.index += 1
+        return v
+
+    def _step_generated(self, spec):
+        v = spec["name"]
         scene = self.scene
-        bmin, bmax, center, diag = self.bmin, self.bmax, self.center, self.diag
-        margin = self.margin
-        R = _rot_matrix(v)
-        Rn = np.array(R, dtype=np.float64)
-        corners = np.array([[x, y, z] for x in (bmin[0], bmax[0]) for y in (bmin[1], bmax[1]) for z in (bmin[2], bmax[2])])
-        loc_c = (corners - center) @ Rn  # coordenadas no espaço da câmera (sem translação)
-        ext = float(max(loc_c[:, 0].max() - loc_c[:, 0].min(), loc_c[:, 1].max() - loc_c[:, 1].min()))
-        ortho = ext * (1.0 + 2.0 * margin) if ext > 0 else diag
+        center, diag = self.center, self.diag
+        if spec["kind"] == "standard":
+            R = _rot_matrix(v)
+            direction = np.array(VIEW_DIR[v], dtype=np.float64)
+            Rn = np.array(R, dtype=np.float64)
+            rot_euler = VIEW_ROT[v]
+        else:
+            direction = three_quarter_direction(spec["azimuth"], spec["elevation"])
+            Rn = look_rotation(direction)
+        ortho = self._ortho_frame_from_bbox(Rn)
         dist = diag * 1.5 + 0.1
-        pos = center + np.array(VIEW_DIR[v], dtype=np.float64) * dist
+        pos = center + direction / (np.linalg.norm(direction) or 1.0) * dist
         cam_data = bpy.data.cameras.new("MV3D_Cam_" + v)
         cam_data.type = "ORTHO"
         cam_data.ortho_scale = ortho
@@ -236,55 +523,106 @@ class ExportJob:
         cam = bpy.data.objects.new("MV3D_Cam_" + v, cam_data)
         self.coll.objects.link(cam)
         cam.location = pos.tolist()
-        cam.rotation_euler = VIEW_ROT[v]
-        # luz presa à câmera (iluminação neutra, igual em todas as vistas)
-        ld = bpy.data.lights.new("MV3D_Sun_" + v, "SUN")
-        ld.energy = 2.0
-        ld.angle = math.radians(15)
-        sun = bpy.data.objects.new("MV3D_Sun_" + v, ld)
-        self.coll.objects.link(sun)
-        sun.parent = cam
-        sun.rotation_euler = (math.radians(20), math.radians(15), 0)
-        fill = bpy.data.lights.new("MV3D_Fill_" + v, "SUN")
-        fill.energy = 0.6
-        fo2 = bpy.data.objects.new("MV3D_Fill_" + v, fill)
-        self.coll.objects.link(fo2)
-        fo2.parent = cam
-        fo2.rotation_euler = (math.radians(-25), math.radians(-30), 0)
+        if spec["kind"] == "standard":
+            cam.rotation_euler = rot_euler
+        else:
+            cam.rotation_mode = "QUATERNION"
+            cam.rotation_quaternion = Matrix(Rn.tolist()).to_quaternion()
+        self._add_lights(v, parent=cam)
 
         scene.camera = cam
-        png = os.path.join(self.out_dir, v + ".png")
-        scene.render.filepath = png
-        if self.ng is not None:
-            self.ng.nodes["MV3D_DepthOut"].file_name = v + "_"
-        bpy.context.view_layer.update()
-        bpy.ops.render.render(write_still=True)
-        self.written.append(png)
-        depth_rel = None
-        if self.ng is not None:
-            depth_rel = os.path.join("depth", v + "_Depth.exr")
+        depth_rel = self._render_to(v)
         m = cam.matrix_world
-        self.meta["views"][v] = {
+        entry = {
             "image": v + ".png",
             "depth": depth_rel,
             "location": list(m.translation),
-            "rotation_euler": list(VIEW_ROT[v]),
+            "rotation_euler": list(cam.rotation_euler) if spec["kind"] == "standard"
+            else list(m.to_euler("XYZ")),
             "matrix_world": [list(r) for r in m],
             "ortho_scale": ortho,
             "clip_start": cam_data.clip_start, "clip_end": cam_data.clip_end,
             "resolution": [self.resolution, self.resolution],
         }
-        self.index += 1
-        return v
+        if spec["kind"] == "standard":
+            entry.update(type="ORTHO", is_auxiliary=False, source="standard")
+        else:
+            fp = camera_frame_params(cam_data, scene)
+            entry.update(
+                type="ORTHO", is_auxiliary=True, source="three_quarter", camera_name=cam.name,
+                azimuth=float(spec["azimuth"]), elevation=float(spec["elevation"]),
+                cam_matrix=[list(r) for r in m], res=[self.resolution, self.resolution],
+                center_x=fp["center_x"], center_y=fp["center_y"],
+                frame_width=fp["frame_width"], frame_height=fp["frame_height"],
+            )
+        self.meta["views"][v] = entry
+
+    def _step_scene_camera(self, spec):
+        v = spec["name"]
+        scene = self.scene
+        cam = spec["object"]
+        try:
+            cam_name = cam.name
+            ctype = cam.data.type
+        except ReferenceError:
+            self.aux_skipped.append(v)
+            _logwarn("Exportar vistas: câmera da vista auxiliar '%s' não existe mais; pulada.", v)
+            return
+        if ctype not in {"ORTHO", "PERSP"}:
+            self.aux_skipped.append(v)
+            _logwarn("Exportar vistas: câmera '%s' mudou para tipo %s; vista '%s' pulada.", cam_name, ctype, v)
+            return
+        dg = bpy.context.evaluated_depsgraph_get()
+        cam_eval = cam.evaluated_get(dg)
+        m = cam_eval.matrix_world.copy()
+        data_eval = cam_eval.data
+        # luzes temporárias com a mesma orientação da câmera (sem parentesco com a câmera do usuário)
+        self._add_lights(v, parent=None, matrix=m)
+        scene.camera = cam  # só troca a câmera ativa da cena (restaurada no cleanup)
+        depth_rel = self._render_to(v)
+        fp = camera_frame_params(data_eval, scene)
+        entry = {
+            "image": v + ".png",
+            "depth": depth_rel,
+            "location": list(m.translation),
+            "rotation_euler": list(m.to_euler("XYZ")),
+            "matrix_world": [list(r) for r in m],
+            "cam_matrix": [list(r) for r in m],
+            "clip_start": float(data_eval.clip_start), "clip_end": float(data_eval.clip_end),
+            "resolution": [self.resolution, self.resolution],
+            "res": [self.resolution, self.resolution],
+            "type": ctype,
+            "is_auxiliary": True,
+            "source": "scene_camera",
+            "camera_name": cam_name,
+            "shift_x": fp["shift_x"], "shift_y": fp["shift_y"],
+        }
+        if ctype == "ORTHO":
+            entry.update(ortho_scale=float(data_eval.ortho_scale),
+                         center_x=fp["center_x"], center_y=fp["center_y"],
+                         frame_width=fp["frame_width"], frame_height=fp["frame_height"])
+        else:
+            entry.update(tan_half_fov_x=fp["tan_half_fov_x"], tan_half_fov_y=fp["tan_half_fov_y"],
+                         lens=float(data_eval.lens), sensor_fit=data_eval.sensor_fit,
+                         sensor_width=float(data_eval.sensor_width), sensor_height=float(data_eval.sensor_height),
+                         camera_shift_x=float(data_eval.shift_x), camera_shift_y=float(data_eval.shift_y),
+                         frame_z=fp["frame_z"])
+        self.meta["views"][v] = entry
 
     def finish(self):
         meta_path = os.path.join(self.out_dir, META_NAME)
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(self.meta, f, indent=2)
+        if self.aux_three_quarter or self.aux_scene_cameras:
+            summ = {k: (vm.get("type", "ORTHO"), vm.get("source", "standard"))
+                    for k, vm in self.meta["views"].items() if vm.get("is_auxiliary")}
+            _loginfo("Exportar vistas: vistas auxiliares gravadas=%s puladas=%s metadados=%s",
+                     summ, self.aux_skipped, meta_path)
         return list(self.written), meta_path
 
     def cleanup(self):
-        """Restaura a cena e remove câmeras/luzes/mundo/compositor temporários. Idempotente."""
+        """Restaura a cena e remove câmeras/luzes/mundo/compositor temporários. Idempotente.
+        Nunca remove nem altera câmeras do usuário."""
         if self.cleaned or not self.prepared:
             self.cleaned = True
             return
@@ -317,10 +655,11 @@ class ExportJob:
         for o, h in list(self.hidden.items()):
             attempt(lambda o=o, h=h: setattr(o, "hide_render", h))
         self.hidden = {}
-        # câmeras e luzes temporárias (inclusive dados órfãos)
+        # câmeras e luzes temporárias (inclusive dados órfãos); só nomes MV3D_*
         if self.coll is not None:
             for o in list(self.coll.objects):
-                attempt(lambda o=o: bpy.data.objects.remove(o, do_unlink=True))
+                if is_temp_object(o):
+                    attempt(lambda o=o: bpy.data.objects.remove(o, do_unlink=True))
         for c in list(bpy.data.cameras):
             if c.name.startswith("MV3D_Cam_") and c.users == 0:
                 attempt(lambda c=c: bpy.data.cameras.remove(c))
@@ -338,9 +677,13 @@ class ExportJob:
 
 
 def export_views(context, objs, out_dir, resolution=1024, margin=0.1,
-                 include_top_bottom=False, save_depth=True):
+                 include_top_bottom=False, save_depth=True,
+                 aux_three_quarter=False, aux_elevation=0.0,
+                 aux_scene_cameras=False, aux_cam_collection=None):
     """Versão síncrona (headless/scripts): prepara, renderiza todas as vistas e restaura a cena."""
-    job = ExportJob(context, objs, out_dir, resolution, margin, include_top_bottom, save_depth)
+    job = ExportJob(context, objs, out_dir, resolution, margin, include_top_bottom, save_depth,
+                    aux_three_quarter=aux_three_quarter, aux_elevation=aux_elevation,
+                    aux_scene_cameras=aux_scene_cameras, aux_cam_collection=aux_cam_collection)
     try:
         job.prepare()
         while not job.done:
@@ -647,9 +990,13 @@ def _dilate(color, filled, iterations, cancel_event=None):
 def project_prepare(context, obj, views_dir, texture_size=1024, power=4.0,
                     use_depth=True, depth_tolerance=0.02, edited_suffix="",
                     base_color=(0.8, 0.8, 0.8), out_name=None, margin_px=8,
-                    image_overrides=None):
+                    image_overrides=None, use_auxiliary=True):
     """Etapa 1 (thread principal do Blender): lê metadados, cria UV se faltar, copia a malha e
-    os pixels das imagens para arrays numpy. Devolve um dict 'job' sem referências bpy."""
+    os pixels das imagens para arrays numpy. Devolve um dict 'job' sem referências bpy.
+
+    0.5.0: percorre TODAS as vistas de multiview_cameras.json (inclusive auxiliares 3/4 e câmeras
+    livres). Arquivos da 0.4.0 (sem 'type'/'is_auxiliary') continuam funcionando: type=ORTHO,
+    is_auxiliary=False. use_auxiliary=False ignora as vistas auxiliares."""
     import time as _time
     t0 = _time.time()
     views_dir = bpy.path.abspath(views_dir)
@@ -667,8 +1014,22 @@ def project_prepare(context, obj, views_dir, texture_size=1024, power=4.0,
 
     views = []
     skipped = []
+    ignored_aux = []
     for v, vm in meta["views"].items():
-        base, ext = os.path.splitext(vm["image"])
+        is_aux = bool(vm.get("is_auxiliary", False))
+        ctype = str(vm.get("type", "ORTHO") or "ORTHO").upper()
+        if is_aux and not use_auxiliary:
+            ignored_aux.append(v)
+            continue
+        if ctype not in ("ORTHO", "PERSP"):
+            skipped.append(v)
+            _logwarn("Projetar vistas: vista '%s' tem tipo de câmera %s não suportado; pulada.", v, ctype)
+            continue
+        if "matrix_world" not in vm and "cam_matrix" not in vm:
+            skipped.append(v)
+            _logwarn("Projetar vistas: vista '%s' sem matriz de câmera; pulada.", v)
+            continue
+        base, ext = os.path.splitext(vm.get("image", v + ".png"))
         cand = os.path.join(views_dir, base + edited_suffix + ext)
         if not os.path.isfile(cand):
             cand = os.path.join(views_dir, vm["image"])
@@ -683,7 +1044,11 @@ def project_prepare(context, obj, views_dir, texture_size=1024, power=4.0,
             dpath = os.path.join(views_dir, vm["depth"])
             if os.path.isfile(dpath):
                 depth = _load_image(dpath, non_color=True)
-        views.append(dict(name=v, meta=vm, path=cand, image=img, depth=depth))
+        views.append(dict(name=v, meta=vm, path=cand, image=img, depth=depth, type=ctype, is_auxiliary=is_aux))
+    if ignored_aux:
+        _loginfo("Projetar vistas: vistas auxiliares ignoradas (pj_use_auxiliary desligado): %s", ignored_aux)
+    _loginfo("Projetar vistas: vistas lidas de %s: %s", meta_path,
+             [(d["name"], d["type"], "auxiliar" if d["is_auxiliary"] else "padrão") for d in views])
     if not views:
         raise LocalError("Nenhuma imagem de vista encontrada em %s." % views_dir)
     job = dict(
@@ -694,6 +1059,7 @@ def project_prepare(context, obj, views_dir, texture_size=1024, power=4.0,
         depth_tolerance=float(depth_tolerance), base_color=tuple(base_color),
         out_name=out_name or (obj.name + "_multiview"), margin_px=int(margin_px),
         prepare_seconds=round(_time.time() - t0, 3),
+        ignored_auxiliary=ignored_aux, use_auxiliary=bool(use_auxiliary),
     )
     return job
 
@@ -722,6 +1088,7 @@ def project_compute(job, progress=None, cancel_event=None):
     acc = np.zeros((H * W, 3), np.float64)
     wsum = np.zeros(H * W, np.float64)
     used = []
+    view_stats = []
     P = pos.reshape(-1, 3).astype(np.float64)
     N = nrm.reshape(-1, 3).astype(np.float64)
     flat_mask = mask.reshape(-1)
@@ -731,22 +1098,52 @@ def project_compute(job, progress=None, cancel_event=None):
         _check_cancel(cancel_event)
         v, vm = vd["name"], vd["meta"]
         _report(progress, "Projetando vista %d/%d (%s)..." % (i + 1, nviews, v), (i) / max(1, nviews))
+        tv = _time.time()
         img = vd["image"]
         ih, iw = img.shape[:2]
         rgb = img[..., :3].astype(np.float64)
         alpha = img[..., 3].astype(np.float64) if img.shape[2] == 4 else np.ones((ih, iw))
 
-        M = np.array(vm["matrix_world"], dtype=np.float64)
+        M = np.array(vm.get("matrix_world", vm.get("cam_matrix")), dtype=np.float64)
         R = M[:3, :3]
         cam_pos = M[:3, 3]
         to_cam = R[:, 2]  # +Z local da câmera aponta para ela
-        s = float(vm["ortho_scale"])
         pc = (P - cam_pos) @ R  # mundo -> espaço da câmera
-        u = (pc[:, 0] / s + 0.5) * iw
-        vv = (pc[:, 1] / s + 0.5) * ih
         depth = -pc[:, 2]
-        inside = (u >= 0) & (u < iw) & (vv >= 0) & (vv < ih) & flat_mask
-        facing = N @ to_cam
+        ctype = vd.get("type", "ORTHO")
+        if ctype == "PERSP":
+            # Projeção em perspectiva (0.5.0). shift_x/shift_y = deslocamento do centro do quadro
+            # em unidades de tangente (calculado de view_frame na exportação).
+            thx = float(vm["tan_half_fov_x"])
+            thy = float(vm["tan_half_fov_y"])
+            shx = float(vm.get("shift_x", 0.0))
+            shy = float(vm.get("shift_y", 0.0))
+            in_front = depth > 1e-9
+            dz = np.where(in_front, depth, 1.0)
+            u = ((((pc[:, 0] / dz) - shx) / thx) * 0.5 + 0.5) * iw
+            vv = ((((pc[:, 1] / dz) - shy) / thy) * 0.5 + 0.5) * ih
+            # direção da vista por texel: do ponto até a câmera
+            to_pt = cam_pos - P
+            dl = np.linalg.norm(to_pt, axis=1, keepdims=True)
+            vdir = to_pt / np.where(dl == 0, 1.0, dl)
+            facing = np.einsum("ij,ij->i", N, vdir)
+            inside_extra = in_front
+        else:
+            s_ortho = float(vm["ortho_scale"])
+            # centro do quadro (0 para câmeras sem deslocamento; câmeras ORTHO com shift têm centro != 0)
+            cx = float(vm.get("center_x", 0.0))
+            cy = float(vm.get("center_y", 0.0))
+            fw = float(vm.get("frame_width", s_ortho)) or s_ortho
+            fh = float(vm.get("frame_height", s_ortho)) or s_ortho
+            if "frame_width" in vm:
+                u = ((pc[:, 0] - cx) / fw + 0.5) * iw
+                vv = ((pc[:, 1] - cy) / fh + 0.5) * ih
+            else:
+                u = ((pc[:, 0] - cx) / s_ortho + 0.5) * iw
+                vv = ((pc[:, 1] - cy) / s_ortho + 0.5) * ih
+            facing = N @ to_cam
+            inside_extra = True
+        inside = (u >= 0) & (u < iw) & (vv >= 0) & (vv < ih) & flat_mask & inside_extra
         w = np.clip(facing, 0.0, 1.0) ** power
 
         col = _sample(rgb, u, vv)
@@ -770,6 +1167,9 @@ def project_compute(job, progress=None, cancel_event=None):
         acc += col * w[:, None]
         wsum += w
         used.append(v)
+        view_stats.append(dict(name=v, type=ctype, is_auxiliary=bool(vd.get("is_auxiliary", False)),
+                               texels=int((w > 1e-6).sum()), depth=dimg is not None,
+                               seconds=round(_time.time() - tv, 3)))
 
     if not used:
         raise LocalError("Nenhuma imagem de vista encontrada em %s." % job["views_dir"])
@@ -800,7 +1200,8 @@ def project_compute(job, progress=None, cancel_event=None):
     _report(progress, "Gravando textura...", 0.97)
     return dict(out=out, W=W, H=H, used=used, skipped=list(job["skipped"]),
                 texels_mesh=int(mask.sum()), texels_painted=int((painted2 & mask).sum()),
-                times=times, triangles=job["triangles"])
+                times=times, triangles=job["triangles"], view_stats=view_stats,
+                ignored_auxiliary=list(job.get("ignored_auxiliary", [])))
 
 
 def project_apply(context, obj, job, result):
@@ -857,11 +1258,11 @@ def project_apply(context, obj, job, result):
 def project_views(context, obj, views_dir, texture_size=1024, power=4.0,
                   use_depth=True, depth_tolerance=0.02, edited_suffix="",
                   base_color=(0.8, 0.8, 0.8), out_name=None, margin_px=8,
-                  image_overrides=None, progress=None, cancel_event=None):
+                  image_overrides=None, progress=None, cancel_event=None, use_auxiliary=True):
     """Versão síncrona (headless/scripts): preparar -> calcular -> aplicar."""
     job = project_prepare(context, obj, views_dir, texture_size=texture_size, power=power,
                           use_depth=use_depth, depth_tolerance=depth_tolerance,
                           edited_suffix=edited_suffix, base_color=base_color, out_name=out_name,
-                          margin_px=margin_px, image_overrides=image_overrides)
+                          margin_px=margin_px, image_overrides=image_overrides, use_auxiliary=use_auxiliary)
     result = project_compute(job, progress=progress, cancel_event=cancel_event)
     return project_apply(context, obj, job, result)

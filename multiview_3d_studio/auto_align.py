@@ -23,6 +23,13 @@ from . import logger
 META_NAME = "multiview_cameras.json"
 ALIGNED_DIR = "aligned"
 ALL_VIEWS = ("front", "back", "left", "right", "top", "bottom")
+
+
+def views_in_order(meta):
+    """0.5.0: vistas padrão na ordem clássica e depois as demais vistas presentes nos metadados
+    (auxiliares 3/4 e câmeras livres cam_*), na ordem em que foram gravadas."""
+    names = list(meta.get("views", {}).keys())
+    return [v for v in ALL_VIEWS if v in names] + [v for v in names if v not in ALL_VIEWS]
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 EDGE_PAD = 3
 FLIP_WARN = 0.08
@@ -342,9 +349,11 @@ def align_prepare(views_dir, sources):
         meta = json.load(f)
     out_dir = os.path.join(views_dir, ALIGNED_DIR)
     jobs, skipped = [], []
-    for view in ALL_VIEWS:
-        if view not in meta.get("views", {}):
-            continue
+    order = views_in_order(meta)
+    extra = [v for v in order if v not in ALL_VIEWS]
+    if extra:
+        logger.info("Alinhamento: vistas auxiliares nos metadados: %s", extra)
+    for view in order:
         ref = os.path.join(views_dir, meta["views"][view]["image"])
         src = sources.get(view)
         if not src or not os.path.isfile(src) or not os.path.isfile(ref):
@@ -398,9 +407,7 @@ def align_all(views_dir, sources, tol=0.10, auto_flip=False):
                 views_dir, tol, auto_flip, {k: v for k, v in sources.items() if v})
     results, skipped = {}, []
     t0 = time.time()
-    for view in ALL_VIEWS:
-        if view not in meta.get("views", {}):
-            continue
+    for view in views_in_order(meta):
         ref = os.path.join(views_dir, meta["views"][view]["image"])
         src = sources.get(view)
         if not src or not os.path.isfile(src) or not os.path.isfile(ref):
