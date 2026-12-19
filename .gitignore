@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Dependências instaladas localmente (gradio_client em libs/)
+libs/
+multiview_3d_studio/libs/
+
+# Backups e temporários
+*.bak
+*.bak-*
+*.bak*
+*.orig
+*.tmp
+*~
+*.swp
+
+# Blender
+*.blend1
+*.blend2
+*.blend@
+*.blend
+
+# Segredos
+*token*
+*TOKEN*
+.env
+.env.*
+*.pem
+*.key
+hf_*token*
+
+# Saídas geradas pelo add-on (não versionar modelos/vistas pessoais)
+multiview_3d/
+aligned/
+*.glb
+*.gltf
+
+# Logs
+*.log
+*.log.*
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
