@@ -8,7 +8,7 @@ Add-on para o Blender que faz o ciclo entre imagens 2D e modelos 3D:
 
 Os passos 2 e 3, incluindo o **alinhamento automático**, são **100% locais** e funcionam sem conta, token ou internet do Hugging Face. O Hugging Face só é usado no passo 1, para criar um modelo 3D a partir de imagens.
 
-Versão do add-on: 0.4.0. Testado no Blender 5.3.1 (Linux x64). Licença: GPL-3.0-or-later (veja `LICENSE`).
+Versão do add-on: 0.5.0. Testado no Blender 5.3.1 (Linux x64). Licença: GPL-3.0-or-later (veja `LICENSE`).
 
 ---
 
@@ -207,6 +207,65 @@ Na 0.4.0:
 
 Os tempos variam com a carga da máquina.
 
+
+### 4.6 Vistas auxiliares (0.5.0)
+
+Além das vistas ortográficas padrão, a 0.5.0 permite exportar e projetar **vistas auxiliares**: ângulos 3/4 pré-definidos e câmeras livres da cena (ortográficas ou em perspectiva). Tudo continua 100% local. As opções vêm desligadas por padrão, então o fluxo clássico não muda até você ligá-las.
+
+**Vistas 3/4** (seção **1. Exportar vistas (3D → 2D)**, quadro **Vistas auxiliares**)
+
+- Marque **Vistas 3/4** (`lv_aux_three_quarter`, padrão desligado).
+- **Elevação 3/4 (°)** (`lv_aux_elevation`, de -45° a 60°, padrão 0°): positivo coloca a câmera acima, olhando para baixo.
+- São geradas 4 vistas ortográficas diagonais, girando em torno do eixo Z: `front_right` (+45°), `front_left` (-45°), `back_right` (+135°) e `back_left` (-135°). O azimute 0 é a frente (câmera em -Y) e o sentido positivo vai para +X (direita do modelo visto de frente).
+- O enquadramento usa a caixa delimitadora do modelo projetada nos eixos da própria câmera, com a mesma margem das vistas padrão, então o modelo não é cortado. O "cima" da imagem fica o mais próximo possível do +Z do mundo.
+
+**Câmeras livres da cena**
+
+- Marque **Câmeras livres da cena** (`lv_aux_scene_cameras`, padrão desligado).
+- **Coleção das câmeras** (`lv_aux_cam_collection`, opcional): se vazia, usa todas as câmeras da cena, exceto as temporárias `MV3D_*`; se preenchida, usa só as câmeras dessa coleção (incluindo subcoleções).
+- Cada câmera vira uma vista `cam_<nome>` com nome limpo (minúsculas, sem acentos, só letras, números e _), com sufixo _2, _3... se houver colisão. Exemplo: a câmera "Câmera Persp. Á" vira `cam_camera_persp_a`.
+- São aceitas câmeras **ortográficas (`ORTHO`)** e **em perspectiva (`PERSP`)**. Câmeras panorâmicas são ignoradas com aviso no log.
+- A câmera é renderizada na resolução quadrada escolhida, com a mesma iluminação neutra das outras vistas. As luzes temporárias copiam a orientação da câmera sem serem ligadas a ela como filhas.
+- **As câmeras do usuário nunca são alteradas, movidas nem apagadas** pela exportação, pelo cancelamento ou pela projeção. Só a câmera ativa da cena é trocada temporariamente e depois restaurada. A limpeza remove apenas objetos `MV3D_*`.
+
+**Botão "Criar câmera da vista atual"** (`mv3d.add_aux_camera`)
+
+Cria uma câmera alinhada à vista atual da viewport 3D, útil para escolher ângulos extras para pintar:
+
+- mantém a orientação e o tipo da viewport (perspectiva ou ortográfica; na visão de câmera, o tipo da câmera da cena);
+- como a exportação é quadrada, o quadro da nova câmera é o **quadrado centrado no retângulo visível da viewport que o contém inteiro**, preservando deslocamentos (pan/shift);
+- vai para a coleção escolhida em **Coleção das câmeras** ou, se nenhuma, para a coleção da cena;
+- depois é só ativar **Câmeras livres da cena** e exportar.
+
+**Projeção das vistas auxiliares (2D → 3D)**
+
+- A projeção lê **todas** as vistas presentes em `multiview_cameras.json`, não só as 6 padrão.
+- Câmeras em perspectiva usam projeção perspectiva exata: u = (((x / -z) - `shift_x`) / `tan_half_fov_x` · 0,5 + 0,5) · largura (e o mesmo para v), com a direção de visão calculada por texel (normalize(posição_da_câmera - posição_do_ponto)) para o peso pela normal. A oclusão compara -z da câmera com o mapa de profundidade .exr, como nas vistas ortográficas. O cálculo continua em numpy, em segundo plano e cancelável.
+- **Usar vistas auxiliares** (`pj_use_auxiliary`, padrão ligado), na seção 2D → 3D: desmarque para projetar só as vistas padrão, ignorando as auxiliares.
+- O alinhamento automático com origem **Escolher arquivos/pasta próprios** e uma pasta definida também procura <vista>.png das vistas auxiliares presentes nos metadados.
+
+**Novos campos de `multiview_cameras.json`** (versão 2 do formato, `addon_version` 0.5.0)
+
+| Campo | Significado |
+|---|---|
+| `type` | "ORTHO" ou "PERSP". Ausente = "ORTHO" (arquivos da 0.4.0). |
+| `is_auxiliary` | true para vistas 3/4 e câmeras livres. Ausente = false. |
+| `source` | "standard", "three_quarter" ou "scene_camera". |
+| `camera_name` | Nome da câmera de origem (temporária nas 3/4, do usuário nas câmeras livres). |
+| `cam_matrix` | Matriz 4x4 da câmera no mundo (igual a matrix_world, mantida por compatibilidade). |
+| `res` | Resolução [largura, altura] (igual a resolution). |
+| `clip_start`, `clip_end` | Planos de corte da câmera. |
+| `ortho_scale` | Escala ortográfica (só ORTHO). |
+| `center_x`, `center_y`, `frame_width`, `frame_height` | Centro e tamanho do quadro no plano da câmera (ORTHO); diferentes de zero quando a câmera tem deslocamento (shift). |
+| `tan_half_fov_x`, `tan_half_fov_y` | Tangente de metade do campo de visão horizontal/vertical (PERSP). |
+| `shift_x`, `shift_y` | Deslocamento do centro do quadro em unidades de tangente (PERSP), já considerando sensor_fit, sensor, lente e o render quadrado. |
+| `azimuth`, `elevation` | Ângulos das vistas 3/4, em graus. |
+| `auxiliary` (raiz) | Opções usadas na exportação: 3/4, elevação, câmeras livres e coleção. |
+
+Os parâmetros de perspectiva e de quadro são obtidos de `Camera.view_frame()`, que já considera tipo, `sensor_fit`, `sensor_width`/`sensor_height`, lente, deslocamento e proporção do render. Arquivos `multiview_cameras.json` da 0.4.0 continuam funcionando sem mudanças.
+
+**Logs**: a exportação registra as opções auxiliares, o plano de vistas, cada vista auxiliar renderizada (nome, origem, tipo `ORTHO`/`PERSP`, ângulos, tempo) e as câmeras ignoradas. A projeção registra as vistas lidas com seu tipo, se são auxiliares, as auxiliares ignoradas por opção e, por vista, o tipo, os texels com peso e o tempo. Erros continuam registrados com traceback.
+
 ---
 
 ## 5. Logs e diagnóstico
@@ -238,6 +297,7 @@ grep -E "\[(ERROR|WARNING)\]" ~/.config/blender-multiview/multiview.log*
 | Geração 3D no HF | Space, vistas enviadas (caminho, resolução, tamanho), parâmetros pedidos e enviados, tempo total, `.glb` salvo, objetos importados, cancelamento, timeout, erro com traceback |
 | Exportar vistas | Objetos, resolução, margem, vistas e arquivos gerados, metadados, tempo, pasta, erro com traceback |
 | Projetar vistas | Objeto, pasta, sufixo, vistas usadas e puladas, criação de UV, textura salva, material, texels da malha e pintados, tempo total e por etapa (rasterização, projeção), número de triângulos, erro com traceback |
+| Vistas auxiliares (0.5.0) | Opções auxiliares, plano de vistas, cada vista auxiliar exportada (tipo `ORTHO`/`PERSP`, origem, tempo), câmeras ignoradas, vistas auxiliares lidas/projetadas/ignoradas na projeção, câmera criada pela vista atual |
 | Operações em segundo plano (0.4.0) | Início do trabalho local, thread que fez o cálculo (ex.: `MV3D-project`), andamento por vista da exportação, cancelamento pedido/concluído, restauração da cena após cancelar a exportação |
 
 ### Como diagnosticar
@@ -256,7 +316,7 @@ Se o log não for criado, confira se `~/.config/blender-multiview/` existe e se 
 Próximas melhorias planejadas:
 
 - **GPU NVIDIA/CUDA:** usar a GPU quando disponível, tanto para reconstrução 3D local (alternativa ao Space do Hugging Face) quanto para acelerar o render das vistas, com volta segura para CPU.
-- **Vistas auxiliares 3/4 e câmeras livres:** exportar e projetar vistas em ângulos intermediários (3/4) ou a partir de câmeras escolhidas na cena, usando as matrizes já salvas em `multiview_cameras.json`.
+- **Integração com o Krita:** abrir a vista exportada ou a textura direto no Krita, para pintar com os pincéis dele, e recarregar no Blender quando o arquivo for salvo. (As vistas auxiliares 3/4 e as câmeras livres, antes listadas aqui, foram implementadas na 0.5.0.)
 - **Cortes e seções:** plano de corte configurável (eixo X/Y/Z ou um objeto/plano da cena) para exportar seções do modelo.
 - **6 vistas em backends compatíveis:** os Spaces atuais do Hunyuan3D aceitam só Frente, Costas, Esquerda e Direita; Topo e Base serão habilitados na reconstrução se um backend futuro aceitar 6 vistas.
 

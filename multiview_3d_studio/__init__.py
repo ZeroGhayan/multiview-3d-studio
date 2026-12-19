@@ -2,10 +2,10 @@
 bl_info = {
     "name": "Multiview 3D Studio",
     "author": "ZeroGhayan / Grok Bot",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > barra lateral (N) > Multiview 3D",
-    "description": "Reconstrução 3D multi-vista via Hugging Face e núcleo local de vistas ortográficas (exportar / projetar de volta)",
+    "description": "Reconstrução 3D multi-vista via Hugging Face e núcleo local de vistas (ortográficas, 3/4 e câmeras livres) para exportar / projetar de volta",
     "category": "3D View",
 }
 
@@ -83,6 +83,19 @@ class MV3D_Props(PropertyGroup):
     lv_top_bottom: BoolProperty(name="Incluir Topo e Base", default=False)
     lv_depth: BoolProperty(name="Salvar profundidade (oclusão)", default=True,
                            description="Salva mapas de profundidade para evitar projetar vistas em partes escondidas")
+    # vistas auxiliares (0.5.0)
+    lv_aux_three_quarter: BoolProperty(
+        name="Vistas 3/4", default=False,
+        description="Também exporta 4 vistas ortográficas diagonais: frente-esquerda, frente-direita, costas-esquerda e costas-direita (±45° e ±135°)")
+    lv_aux_elevation: FloatProperty(
+        name="Elevação 3/4 (°)", default=0.0, min=-45.0, max=60.0,
+        description="Inclinação vertical das vistas 3/4 em graus: positivo = câmera acima olhando para baixo")
+    lv_aux_scene_cameras: BoolProperty(
+        name="Câmeras livres da cena", default=False,
+        description="Também exporta a partir das câmeras da cena (ortográficas ou perspectiva). As câmeras nunca são alteradas nem apagadas")
+    lv_aux_cam_collection: PointerProperty(
+        name="Coleção das câmeras", type=bpy.types.Collection,
+        description="Opcional: usa só as câmeras desta coleção (e subcoleções). Vazio = todas as câmeras da cena, exceto as temporárias MV3D_*")
     pj_dir: StringProperty(name="Pasta das vistas editadas", subtype="DIR_PATH", default="//multiview_3d/views/")
     pj_suffix: StringProperty(name="Sufixo das editadas", default="",
                               description="Ex.: _edit usa front_edit.png se existir; senão usa front.png")
@@ -90,6 +103,9 @@ class MV3D_Props(PropertyGroup):
     pj_power: FloatProperty(name="Nitidez da mistura", default=4.0, min=0.5, max=16.0,
                             description="Maior = cada vista domina mais a face que está de frente para ela")
     pj_depth: BoolProperty(name="Usar profundidade (oclusão)", default=True)
+    pj_use_auxiliary: BoolProperty(
+        name="Usar vistas auxiliares", default=True,
+        description="Inclui na projeção as vistas auxiliares (3/4 e câmeras livres) presentes em multiview_cameras.json")
     # alinhamento automático
     al_enable: BoolProperty(
         name="Alinhar imagens originais automaticamente",
@@ -352,10 +368,16 @@ class MV3D_OT_export_views(Operator):
             self.report({"ERROR"}, "Selecione uma malha.")
             return None
         out = _export_out_dir(pr)
+        coll = pr.lv_aux_cam_collection if pr.lv_aux_scene_cameras else None
         logger.info("Exportar vistas (3D->2D): início. objetos=%s resolução=%s margem=%s topo/base=%s profundidade=%s pasta=%s modo=%s",
                     [o.name for o in objs], pr.lv_res, round(pr.lv_margin, 3), pr.lv_top_bottom, pr.lv_depth, out,
                     "interativo (1 vista por passo)" if _interactive(context) else "headless/síncrono")
-        return local_views.ExportJob(context, objs, out, pr.lv_res, pr.lv_margin, pr.lv_top_bottom, pr.lv_depth), out
+        logger.info("Exportar vistas: auxiliares: 3/4=%s elevação=%.1f° câmeras_livres=%s coleção=%s",
+                    pr.lv_aux_three_quarter, pr.lv_aux_elevation, pr.lv_aux_scene_cameras,
+                    coll.name if coll is not None else "(todas da cena)")
+        return local_views.ExportJob(context, objs, out, pr.lv_res, pr.lv_margin, pr.lv_top_bottom, pr.lv_depth,
+                                     aux_three_quarter=pr.lv_aux_three_quarter, aux_elevation=pr.lv_aux_elevation,
+                                     aux_scene_cameras=pr.lv_aux_scene_cameras, aux_cam_collection=coll), out
 
     def _done_report(self, context, files, meta_path, out, t0):
         pr = context.scene.mv3d
@@ -376,13 +398,21 @@ class MV3D_OT_export_views(Operator):
         job, out = st
         t0 = time.time()
         try:
-            files, meta = local_views.export_views(context, job.objs, out, job.resolution, job.margin,
-                                                   job.include_top_bottom, job.save_depth)
+            # usa o próprio job (inclui as opções de vistas auxiliares da 0.5.0)
+            job.prepare()
+            while not job.done:
+                tv = time.time()
+                v = job.step()
+                logger.info("Exportar vistas: vista %d/%d (%s) renderizada em %.1f s", job.index, job.total, v,
+                            time.time() - tv)
+            files, meta = job.finish()
         except Exception as e:
             logger.exception("Exportar vistas: FALHA após %.1f s", time.time() - t0)
             traceback.print_exc()
             self.report({"ERROR"}, "Falha ao exportar: %s" % e)
             return {"CANCELLED"}
+        finally:
+            job.cleanup()
         self._done_report(context, files, meta, out, t0)
         return {"FINISHED"}
 
@@ -485,6 +515,139 @@ class MV3D_OT_export_views(Operator):
         # janela fechada / arquivo recarregado durante a exportação
         logger.warning("Exportar vistas: operador modal encerrado pelo Blender; restaurando a cena.")
         self._cleanup_modal(context)
+
+
+def _find_view3d(context):
+    """Devolve (area, region, space, region_3d) da viewport 3D do contexto, ou None."""
+    area = getattr(context, "area", None)
+    if area is not None and area.type == "VIEW_3D":
+        region = context.region if context.region is not None and context.region.type == "WINDOW" else None
+        if region is None:
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+        sp = area.spaces.active
+        if region is not None and sp is not None and sp.region_3d is not None:
+            return area, region, sp, sp.region_3d
+    scr = getattr(context, "screen", None)
+    if scr is not None:
+        for a in scr.areas:
+            if a.type == "VIEW_3D":
+                region = next((r for r in a.regions if r.type == "WINDOW"), None)
+                sp = a.spaces.active
+                if region is not None and sp.region_3d is not None:
+                    return a, region, sp, sp.region_3d
+    return None
+
+
+def viewport_camera_params(region, space, rv3d, scene):
+    """Converte a vista atual da viewport em parâmetros de câmera (0.5.0).
+
+    Usa rv3d.window_matrix, que leva o espaço da vista (câmera) para o espaço de recorte:
+      perspectiva: ndc_x = a * (x / -z) + b      ortográfica: ndc_x = a * x + b
+    As bordas da viewport (ndc = ±1) dão o retângulo visível. Como a exportação é quadrada,
+    o quadro da câmera é o QUADRADO centrado nesse retângulo que o contém inteiro
+    (lado = maior lado do retângulo), preservando deslocamentos (pan/shift).
+    Devolve dict: type, matrix_world (4x4), lens/shift (PERSP) ou ortho_scale/shift (ORTHO)."""
+    from mathutils import Matrix, Vector
+    W = rv3d.window_matrix
+    a, b = float(W[0][0]), float(W[0][2])
+    c, d = float(W[1][1]), float(W[1][2])
+    if abs(a) < 1e-12 or abs(c) < 1e-12:
+        raise RuntimeError("Matriz de projeção da viewport inválida.")
+    x0, x1 = sorted(((-1.0 - b) / a, (1.0 - b) / a))
+    y0, y1 = sorted(((-1.0 - d) / c, (1.0 - d) / c))
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    side = max(x1 - x0, y1 - y0)
+    rot = rv3d.view_matrix.inverted().to_3x3().normalized()
+    persp = rv3d.view_perspective
+    if persp == "CAMERA" and scene.camera is not None and scene.camera.data.type in {"ORTHO", "PERSP"}:
+        ctype = scene.camera.data.type
+    elif persp == "ORTHO" or (persp == "CAMERA" and not rv3d.is_perspective):
+        ctype = "ORTHO"
+    else:
+        ctype = "PERSP"
+    if ctype == "ORTHO":
+        loc = Vector(rv3d.view_location) + rot @ Vector((0.0, 0.0, float(rv3d.view_distance)))
+        if persp == "CAMERA" and scene.camera is not None:
+            loc = rv3d.view_matrix.inverted().translation
+    else:
+        loc = rv3d.view_matrix.inverted().translation
+    mw = rot.to_4x4()
+    mw.translation = loc
+    out = {"type": ctype, "matrix_world": mw, "side": side, "center": (cx, cy),
+           "view_perspective": persp, "region": (region.width, region.height)}
+    if ctype == "PERSP":
+        sensor = 36.0
+        out["lens"] = sensor / side            # quadro quadrado: lado em tangente = sensor / lente
+        out["shift_x"] = cx / side             # deslocamento do Blender = fração do lado do quadro
+        out["shift_y"] = cy / side
+        out["sensor_width"] = sensor
+    else:
+        out["ortho_scale"] = side              # quadro quadrado: lado em unidades do mundo
+        out["shift_x"] = cx / side
+        out["shift_y"] = cy / side
+    return out
+
+
+class MV3D_OT_add_aux_camera(Operator):
+    bl_idname = "mv3d.add_aux_camera"
+    bl_label = "Criar câmera da vista atual"
+    bl_description = ("Cria uma câmera alinhada à vista atual da viewport 3D (perspectiva ou ortográfica), "
+                      "na coleção escolhida em 'Coleção das câmeras' ou na coleção da cena. "
+                      "Ative 'Câmeras livres da cena' para exportá-la como vista auxiliar")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return not _job["active"]
+
+    def execute(self, context):
+        pr = context.scene.mv3d
+        found = _find_view3d(context)
+        if found is None:
+            logger.error("Criar câmera da vista atual: nenhuma viewport 3D disponível.")
+            self.report({"ERROR"}, "Nenhuma viewport 3D disponível.")
+            return {"CANCELLED"}
+        area, region, space, rv3d = found
+        try:
+            p = viewport_camera_params(region, space, rv3d, context.scene)
+            existing = {o.name for o in bpy.data.objects}
+            base = "AuxCam"
+            name, k = base, 1
+            while name in existing or ("cam_" + local_views.slugify(name)) in set():
+                k += 1
+                name = "%s.%03d" % (base, k)
+            cd = bpy.data.cameras.new(name)
+            cd.type = p["type"]
+            if p["type"] == "PERSP":
+                cd.sensor_fit = "AUTO"
+                cd.sensor_width = p["sensor_width"]
+                cd.lens = p["lens"]
+            else:
+                cd.ortho_scale = p["ortho_scale"]
+            cd.shift_x = p["shift_x"]
+            cd.shift_y = p["shift_y"]
+            cd.clip_start = space.clip_start
+            cd.clip_end = space.clip_end
+            cam = bpy.data.objects.new(name, cd)
+            target = pr.lv_aux_cam_collection or context.scene.collection
+            target.objects.link(cam)
+            cam.matrix_world = p["matrix_world"]
+        except Exception as e:
+            logger.exception("Criar câmera da vista atual: FALHA")
+            self.report({"ERROR"}, "Falha ao criar câmera: %s" % e)
+            return {"CANCELLED"}
+        logger.info("Criar câmera da vista atual: '%s' tipo=%s viewport=%s região=%s lente=%s ortho_scale=%s "
+                    "shift=(%.4f, %.4f) posição=%s coleção=%s",
+                    cam.name, p["type"], p["view_perspective"], p["region"],
+                    round(p.get("lens", 0.0), 3) if p["type"] == "PERSP" else "-",
+                    round(p.get("ortho_scale", 0.0), 4) if p["type"] == "ORTHO" else "-",
+                    p["shift_x"], p["shift_y"], [round(x, 4) for x in cam.location], target.name)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        cam.select_set(True)
+        context.view_layer.objects.active = cam
+        self.report({"INFO"}, "Câmera '%s' (%s) criada em '%s'." % (cam.name, p["type"], target.name))
+        return {"FINISHED"}
 
 
 class MV3D_OT_open_views_folder(Operator):
@@ -601,13 +764,17 @@ def _project_begin(pipe, context):
     try:
         pipe.pjob = local_views.project_prepare(
             context, obj, pdir, texture_size=pr.pj_size, power=pr.pj_power, use_depth=pr.pj_depth,
-            edited_suffix=pr.pj_suffix.strip(), image_overrides=pipe.overrides)
+            edited_suffix=pr.pj_suffix.strip(), image_overrides=pipe.overrides,
+            use_auxiliary=pr.pj_use_auxiliary)
     except Exception as e:
         logger.exception("Projetar vistas: FALHA ao preparar após %.1f s", time.time() - pipe.t0)
         return str(e)
-    logger.info("Projetar vistas: dados preparados em %.2f s. triângulos=%d vistas=%s puladas=%s UV_criada=%s",
-                pipe.pjob["prepare_seconds"], pipe.pjob["triangles"], [v["name"] for v in pipe.pjob["views"]],
-                pipe.pjob["skipped"], pipe.pjob["made_uv"])
+    logger.info("Projetar vistas: dados preparados em %.2f s. triângulos=%d vistas=%s puladas=%s UV_criada=%s "
+                "usar_auxiliares=%s auxiliares_ignoradas=%s",
+                pipe.pjob["prepare_seconds"], pipe.pjob["triangles"],
+                [(v["name"], v.get("type", "ORTHO")) for v in pipe.pjob["views"]],
+                pipe.pjob["skipped"], pipe.pjob["made_uv"], pipe.pjob.get("use_auxiliary"),
+                pipe.pjob.get("ignored_auxiliary"))
     pipe.phase = "project"
     pipe.t_phase = time.time()
     _job["status"] = "Preparando projeção..."
@@ -630,6 +797,12 @@ def _project_finish(pipe, context, op):
                 time.time() - pipe.t0, tm.get("total_compute", -1), tm.get("raster", -1), tm.get("project", -1),
                 st["used"], st["skipped"], st["made_uv"], st.get("triangles"), st["out_path"], st["material"],
                 st["texels_mesh"], st["texels_painted"])
+    for vs in st.get("view_stats") or []:
+        logger.info("Projetar vistas: vista '%s' tipo=%s %s -> texels_com_peso=%d profundidade=%s tempo=%.2f s",
+                    vs["name"], vs["type"], "auxiliar" if vs["is_auxiliary"] else "padrão", vs["texels"],
+                    "sim" if vs["depth"] else "não", vs["seconds"])
+    if st.get("ignored_auxiliary"):
+        logger.info("Projetar vistas: vistas auxiliares ignoradas por opção: %s", st["ignored_auxiliary"])
     if st["skipped"]:
         logger.warning("Projetar vistas: vistas sem imagem, puladas: %s", st["skipped"])
     msg = "Textura %s gerada com as vistas %s" % (os.path.basename(st["out_path"]), ", ".join(st["used"]))
@@ -663,9 +836,9 @@ class _PipelineOperator:
                 return None
             if obj.mode != "OBJECT":
                 bpy.ops.object.mode_set(mode="OBJECT")
-            logger.info("Projetar vistas (2D->3D): início. objeto=%s pasta=%s sufixo=%r textura=%s potência=%s profundidade=%s alinhar=%s",
+            logger.info("Projetar vistas (2D->3D): início. objeto=%s pasta=%s sufixo=%r textura=%s potência=%s profundidade=%s alinhar=%s usar_auxiliares=%s",
                         obj.name, bpy.path.abspath(pr.pj_dir), pr.pj_suffix.strip(), pr.pj_size, round(pr.pj_power, 2),
-                        pr.pj_depth, pr.al_enable)
+                        pr.pj_depth, pr.al_enable, pr.pj_use_auxiliary)
             return obj
         logger.info("Alinhar (prévia): início. pasta=%s", bpy.path.abspath(pr.pj_dir))
         return True
@@ -874,12 +1047,23 @@ class MV3D_OT_open_log_folder(Operator):
 def _align_sources(pr):
     src = {}
     folder = bpy.path.abspath(pr.al_folder) if pr.al_folder else ""
-    for v in auto_align.ALL_VIEWS:
+    view_names = list(auto_align.ALL_VIEWS)
+    if pr.al_source == "FILES" and folder:
+        # 0.5.0: também procura <vista>.png das vistas auxiliares presentes nos metadados
+        try:
+            mp = os.path.join(bpy.path.abspath(pr.pj_dir), local_views.META_NAME)
+            if os.path.isfile(mp):
+                import json
+                with open(mp, "r", encoding="utf-8") as f:
+                    view_names = auto_align.views_in_order(json.load(f))
+        except Exception:
+            logger.exception("Alinhamento: não foi possível ler as vistas auxiliares dos metadados")
+    for v in view_names:
         p = ""
         if pr.al_source == "HF":
             if v in hf_backend.VIEWS:
                 p = getattr(pr, "hf_" + v)
-        else:
+        elif hasattr(pr, "al_" + v):
             p = getattr(pr, "al_" + v)
         p = bpy.path.abspath(p) if p else ""
         if (not p or not os.path.isfile(p)) and pr.al_source == "FILES":
@@ -986,6 +1170,16 @@ class MV3D_PT_export(_Base, Panel):
         row.prop(pr, "lv_margin")
         l.prop(pr, "lv_top_bottom")
         l.prop(pr, "lv_depth")
+        box = l.box()
+        box.label(text="Vistas auxiliares (opcional)", icon="CAMERA_DATA")
+        box.prop(pr, "lv_aux_three_quarter")
+        if pr.lv_aux_three_quarter:
+            box.prop(pr, "lv_aux_elevation")
+        box.prop(pr, "lv_aux_scene_cameras")
+        box.prop(pr, "lv_aux_cam_collection")
+        row = box.row()
+        row.enabled = not _job["active"]
+        row.operator("mv3d.add_aux_camera", icon="ADD")
         busy = _job["active"]
         row = l.row()
         row.enabled = not busy
@@ -1022,6 +1216,7 @@ class MV3D_PT_project(_Base, Panel):
         row.prop(pr, "pj_size")
         row.prop(pr, "pj_power")
         l.prop(pr, "pj_depth")
+        l.prop(pr, "pj_use_auxiliary")
         box = l.box()
         box.label(text="Alinhamento automático (opcional, local)")
         box.prop(pr, "al_enable", text="Alinhar imagens originais às vistas exportadas")
@@ -1062,7 +1257,7 @@ class MV3D_PT_project(_Base, Panel):
 
 
 classes = (MV3D_Preferences, MV3D_Props, MV3D_OT_hf_check, MV3D_OT_hf_reconstruct, MV3D_OT_hf_cancel,
-           MV3D_OT_export_views, MV3D_OT_open_views_folder, MV3D_OT_project_views, MV3D_OT_local_cancel,
+           MV3D_OT_export_views, MV3D_OT_add_aux_camera, MV3D_OT_open_views_folder, MV3D_OT_project_views, MV3D_OT_local_cancel,
            MV3D_OT_open_log_folder, MV3D_OT_align_preview, MV3D_OT_open_aligned_folder,
            MV3D_PT_hf, MV3D_PT_export, MV3D_PT_project, MV3D_PT_logs)
 
